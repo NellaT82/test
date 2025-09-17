@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <!-- VERSION: fuld – Én-knap NFC + tom-tag prompt & skriv + opsæt/nedtag m. valgt dato + tjekboks-nedtag -->
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1, user-scalable=no"/>
+  <title>Sagsstyring</title>
+
+  <!-- Tailwind -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React + Babel -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    :root{--bg1:#eff6ff;--bg2:#fff7ed;--bg3:#fdf2f8}
+    body{background:linear-gradient(120deg,var(--bg1) 0%,var(--bg2) 50%,var(--bg3) 100%)}
+    .container{max-width:1120px}
+    .card{background:#fff;border:1px solid #e5e7eb;border-radius:16px;box-shadow:0 6px 18px rgba(0,0,0,.06)}
+    input,select,textarea,button{min-height:44px}
+    .btn{display:inline-flex;align-items:center;justify-content:center;padding:.5rem .75rem;border-radius:.5rem;font-size:.875rem;font-weight:500}
+    .btn-primary{background:#2563eb;color:#fff}.btn-primary:hover{background:#1d4ed8}
+    .btn-ghost{background:#fff;color:#374151;border:1px solid #d1d5db}.btn-ghost:hover{background:#f9fafb}
+    .btn-danger{background:#dc2626;color:#fff}.btn-danger:hover{background:#b91c1c}
+    .btn-soft{background:#eef2ff;color:#3730a3}.btn-soft:hover{background:#e0e7ff}
+    .input{width:100%;border:1px solid #d1d5db;border-radius:.5rem;padding:.5rem .75rem;font-size:.9rem}
+    .label{display:block;font-size:11px;font-weight:700;color:#6b7280;margin-bottom:.25rem;letter-spacing:.02em;text-transform:uppercase}
+    .chip{display:inline-flex;align-items:center;gap:.25rem;padding:.125rem .5rem;border-radius:9999px;font-size:11px;font-weight:600;background:#f3f4f6;color:#374151}
+    .chip-blue{background:#dbeafe;color:#1e40af}.chip-red{background:#fee2e2;color:#991b1b}.chip-amber{background:#fef3c7;color:#92400e}
+    .toolbar{position:sticky;top:0;z-index:20;backdrop-filter:blur(8px);
+      background:linear-gradient(120deg,rgba(239,246,255,.9),rgba(255,247,237,.9),rgba(253,242,248,.9))}
+  </style>
+</head>
+<body>
+  <div id="root" class="container mx-auto p-3 md:p-6">Indlæser…</div>
+
+  <script type="text/babel">
+    const {useState,useEffect,useMemo} = React;
+
+    // ---------- helpers ----------
+    const nowISO = () => new Date().toISOString().slice(0,19).replace("T"," ");
+    const toLocalDT = (d=new Date())=>{
+      const pad=n=>String(n).padStart(2,"0");
+      const y=d.getFullYear(), m=pad(d.getMonth()+1), da=pad(d.getDate());
+      const h=pad(d.getHours()), mi=pad(d.getMinutes());
+      return `${y}-${m}-${da}T${h}:${mi}`;
+    };
+    const fromLocalDT = (s)=> s ? s.replace("T"," ")+":00" : nowISO();
+    const uuid = () => Math.random().toString(36).slice(2)+Date.now().toString(36);
+
+    const CASE_TYPES=["Udtørring","Varme","Begge dele"];
+    const TYPES_UDT=["Affugter","Blæser","Drænhulsblæser","Generator","Tank","Diverse","Andet","Slange"];
+    const TYPES_VARME=["Fyr","Kalorifer","Tank","Generator","Kedelcentral","Varmepumpe","Diverse","Andet","Slange"];
+
+    const STORAGE_KEY="sagsstyring_simple_scan_v1";
+    const loadCases=()=>{try{const d=JSON.parse(localStorage.getItem(STORAGE_KEY)||"[]");return Array.isArray(d)?d:[]}catch{return[]}};
+    const saveCases=(arr)=>localStorage.setItem(STORAGE_KEY,JSON.stringify(arr));
+
+    const Field=({label,children})=><div>{label&&<div className="label">{label}</div>}{children}</div>;
+    const Text =(p)=><input {...p} className={"input "+(p.className||"")}/>;
+    const Num  =(p)=><input {...p} inputMode="decimal" className={"input "+(p.className||"")}/>;
+    const Sel  =({value,onChange,options,className})=>(<select value={value} onChange={onChange} className={"input "+(className||"")}>{options.map(o=><option key={o} value={o}>{o||"—"}</option>)}</select>);
+
+    const pluralMap={ "Affugter":"affugtere","Blæser":"blæsere","Drænhulsblæser":"drænhulsblæsere","Generator":"generatorer","Tank":"tanke","Fyr":"fyr","Kalorifer":"kaloriferer","Kedelcentral":"kedelcentraler","Varmepumpe":"varmepumper","Diverse":"diverse","Andet":"andet","Slange":"slanger" };
+    const toPlural=(t)=>pluralMap[t]||(t||"maskiner").toLowerCase()+"r";
+
+    const toDate=(s)=>s?new Date(s.replace(" ","T")):null;
+
+    // ---------- NFC utils (én knap) ----------
+    let nfcScanController=null;
+    function stopNfc(){try{nfcScanController?.abort()}catch(_){} nfcScanController=null;}
+
+    function parseTextRecords(msg){
+      const out=[];
+      for(const rec of msg.records||[]){
+        if(rec.recordType==="text"){
+          out.push(new TextDecoder(rec.encoding||"utf-8").decode(rec.data));
+        }
+      }
+      return out;
+    }
+    function parseSkadan(text){
+      if(!text) return null;
+      try{
+        const o=JSON.parse(text);
+        if(o&&(o.skadan===1||o.brand==="SKADAN")) return {type:o.type||"",serial:o.serial||""};
+      }catch(_){}
+      if(!text.startsWith("SKADAN|")) return null;
+      const parts=text.split("|").slice(1); const o={};
+      for(const p of parts){const [k,...r]=p.split("="); o[k]=r.join("=");}
+      return {type:o.type||"",serial:o.serial||""};
+    }
+    function parseNfcMessage(message){
+      const texts=parseTextRecords(message);
+      return texts.map(parseSkadan).find(Boolean)||null;
+    }
+    function makeSkadanPayloads(m){
+      return {
+        json: JSON.stringify({skadan:1,type:m.type||"Maskine",serial:m.serial||""}),
+        pipe: `SKADAN|type=${m.type||"Maskine"}|serial=${m.serial||""}`
+      };
+    }
+    async function writeMachineToTag(machine){
+      if(!("NDEFReader" in window)) throw new Error("WebNFC ikke understøttet");
+      const ndef=new NDEFReader();
+      const p=makeSkadanPayloads(machine);
+      // Chrome kræver en bruger-gestus (klik). Denne funktion kaldes fra en knap.
+      await ndef.write({records:[
+        {recordType:"text",data:p.json},
+        {recordType:"text",data:p.pipe}
+      ]});
+      return p;
+    }
+    async function scanNFC(onReading,setMsg){
+      if(!("NDEFReader" in window)){ setMsg("WebNFC kræver Android + Chrome + HTTPS."); throw new Error("unsupported"); }
+      stopNfc();
+      nfcScanController=new AbortController();
+      const ndef=new NDEFReader();
+      try{
+        setMsg("Scanner… hold tag tæt på.");
+        await ndef.scan({signal:nfcScanController.signal});
+        ndef.onreading = onReading;
+        ndef.onreadingerror = ()=>setMsg("Kunne ikke læse – prøv igen.");
+        return ndef;
+      }catch(e){
+        setMsg(e?.name==="NotAllowedError"?"Adgang til NFC afvist. Tryk knappen igen.":(e?.name==="SecurityError"?"Kør via HTTPS i aktiv fane på Android/Chrome.":("NFC-fejl: "+(e?.message||e))));
+        throw e;
+      }
+    }
+
+    // ---------- LOG ----------
+    const LogList=({log})=>!log?.length?<p className="text-gray-500">Ingen log endnu.</p>:(
+      <ul className="space-y-1">{log.slice().reverse().map(r=><li key={r.id} className="text-sm"><span className="text-gray-500">{r.time}:</span> {r.text}</li>)}</ul>
+    );
+
+    // ---------- BOGHOLDERI (kort) ----------
+    function AccountingTab({machines}){
+      const active = machines.filter(m=>m.opsatDato && !m.nedtagetDato).length;
+      const down   = machines.filter(m=>m.nedtagetDato).length;
+      return (
+        <div className="card p-4">
+          <h2 className="font-semibold mb-2">Bogholderi (kort)</h2>
+          <div className="flex flex-wrap gap-2">
+            <span className="chip chip-blue">Aktive: {active}</span>
+            <span className="chip chip-red">Nedtaget: {down}</span>
+            <span className="chip">I alt: {machines.length}</span>
+          </div>
+          <p className="text-xs text-gray-500 mt-2">Detaljeret per-dag rapport kan tilføjes som før, men her er fokus på det enkle scan-flow.</p>
+        </div>
+      );
+    }
+
+    // ---------- editor ----------
+    function CaseEditor({initial,onCancel,onSave,onArchiveToggle}){
+      const [tab,setTab]=useState("Maskiner");
+      const [nfcMsg,setNfcMsg]=useState("");
+      const [writePlan,setWritePlan]=useState(null); // {machineIdx, nfcId}
+      const [dt,setDt]=useState(toLocalDT(new Date())); // valgt dato/klok til opsæt/nedtag
+
+      // Sagsfelter
+      const [title,setTitle]=useState(initial.title||"");
+      const [voresSagsnr,setVores]=useState(initial.voresSagsnr||"");
+      const [kundensSagsnr,setKundens]=useState(initial.kundensSagsnr||"");
+      const [adresse,setAdresse]=useState(initial.adresse||"");
+      const [bygherre,setBygherre]=useState(initial.bygherre||"");
+      const [plNavn,setPLNavn]=useState(initial.projektlederNavn||"");
+      const [plTlf,setPLTlf]=useState(initial.projektlederTlf||"");
+      const [plEmail,setPLEmail]=useState(initial.projektlederEmail||"");
+      const [sagsansvarlig,setSagsansvarlig]=useState(initial.sagsansvarlig||"");
+      const [caseType,setCaseType]=useState(initial.caseType||"");
+      const [archived,setArchived]=useState(!!initial.archived);
+
+      const [blocks,setBlocks]=useState(initial.blocks||[]);
+      const [machines,setMachines]=useState((initial.machines||[]).map(m=>({...m,opsatDato:m.opsatDato||"",nedtagetDato:m.nedtagetDato||""})));
+      const [log,setLog]=useState(initial.log||[]);
+
+      const addLog=(text)=> setLog(prev=>[...prev,{id:uuid(),time:nowISO(),text}]);
+
+      // Maskiner – basic helpers
+      const updMachine = (i,k,v)=>{ const n=[...machines]; n[i]={...n[i],[k]:v}; setMachines(n); };
+
+      // ---- ÉN KNAP: Aktiver NFC scan ----
+      async function onScan(){
+        try{
+          const chosenTS = fromLocalDT(dt); // "YYYY-MM-DD hh:mm:ss"
+          setNfcMsg("Scanner… hold tag tæt på.");
+          await scanNFC(async (ev)=>{
+            const nfcId=ev.serialNumber||"";
+            const data=parseNfcMessage(ev.message); // {type,serial} eller null
+
+            // Find maskine (først på NFC-ID, ellers på serial hvis læst)
+            let idx = machines.findIndex(m=>m.nfc===nfcId);
+            if(idx===-1 && data?.serial){ idx = machines.findIndex(m=>m.serial && m.serial===data.serial); }
+
+            // Hvis ikke fundet → prompt hvis nødvendigt, skriv, opret og OPSÆT
+            if(idx===-1){
+              let type = data?.type || "";
+              let serial = data?.serial || "";
+              if(!serial){
+                serial = prompt("Tagget er tomt eller uden serienr. Indtast serienummer:","");
+                if(!serial){ setNfcMsg("Ingen ændring (mangler serienr.)."); addLog(`NFC ${nfcId}: afbrudt – ingen serienr.`); return; }
+              }
+              if(!type){
+                type = prompt("Angiv maskintype (fx Affugter, Blæser, Kalorifer):","Affugter") || "Affugter";
+              }
+              // Skriv til tag (så det huskes næste gang)
+              try{
+                await writeMachineToTag({type,serial});
+                addLog(`Skrev til tag ${nfcId}: ${type} · ${serial}`);
+              }catch(e){
+                addLog(`Kunne ikke skrive til tag ${nfcId}: ${e?.message||e}`);
+              }
+              const newM = { id:uuid(), type, serial, nfc:nfcId, blockId:"", price:"", expanded:false, opsatDato:chosenTS, nedtagetDato:"" };
+              setMachines(prev=>[...prev,newM]);
+              setNfcMsg(`Oprettede & opsatte ${type} · ${serial} (${chosenTS}).`);
+              addLog(`NFC ${nfcId}: oprettede & OPSAT ${type} · ${serial} (${chosenTS})`);
+              return;
+            }
+
+            // Maskine fundet → hvis ikke opsat, sæt OPSAT = valgt dato; ellers hvis ikke nedtaget, sæt NEDTAGET = valgt dato.
+            const m = machines[idx];
+            const next=[...machines];
+            if(!m.nfc) next[idx] = { ...m, nfc:nfcId };
+            if(!m.opsatDato){
+              next[idx] = { ...next[idx], opsatDato:chosenTS };
+              addLog(`NFC ${nfcId}: OPSAT ${m.serial||m.id} (${chosenTS})`);
+              setNfcMsg(`Markerede OPSAT (${chosenTS}).`);
+            }else if(!m.nedtagetDato){
+              next[idx] = { ...next[idx], nedtagetDato:chosenTS };
+              addLog(`NFC ${nfcId}: NEDTAGET ${m.serial||m.id} (${chosenTS})`);
+              setNfcMsg(`Markerede NEDTAGET (${chosenTS}).`);
+            }else{
+              setNfcMsg(`Allerede opsat og nedtaget (ingen ændring).`);
+            }
+            setMachines(next);
+          }, setNfcMsg);
+        }catch(_){}
+      }
+
+      // Nedtag via tjekboks (fallback / batch)
+      function toggleDown(i, checked){
+        const ts = fromLocalDT(dt);
+        const m = machines[i];
+        const next=[...machines];
+        if(checked){
+          if(!m.opsatDato){ next[i]={...m, opsatDato:ts, nedtagetDato:ts}; addLog(`Tjek-nedtag: (manglede opsat) sat OPSAT & NEDTAGET ${m.serial||m.id} (${ts})`); }
+          else{ next[i]={...m, nedtagetDato:ts}; addLog(`Tjek-nedtag: sat NEDTAGET ${m.serial||m.id} (${ts})`); }
+        }else{
+          next[i]={...m, nedtagetDato:""}; addLog(`Tjek-nedtag: fjernede NEDTAGET for ${m.serial||m.id}`);
+        }
+        setMachines(next);
+      }
+
+      // Gem
+      const save=()=>{
+        const payload={ ...initial,
+          title, voresSagsnr, kundensSagsnr, adresse, bygherre,
+          projektlederNavn:plNavn, projektlederTlf:plTlf, projektlederEmail:plEmail,
+          sagsansvarlig, caseType, archived, blocks, machines, log,
+          updatedAt: nowISO(),
+          pricing: initial.pricing || {ext:{slange:{},other:[]}}
+        };
+        onSave(payload);
+      };
+
+      const TabBtn=({t})=><button className={`px-3 py-2 rounded-md text-sm ${tab===t?"bg-white shadow":"bg-white/70"}`} onClick={()=>setTab(t)}>{t}</button>;
+
+      return (
+        <div className="space-y-4">
+          {/* Toolbar */}
+          <div className="toolbar py-2 px-2 rounded-xl border border-gray-200 flex items-center justify-between">
+            <button className="text-blue-700 font-medium" onClick={onCancel}>← Oversigt</button>
+            <div className="flex gap-2 flex-wrap">
+              <button className="btn btn-ghost" onClick={()=>{const v=!archived; onArchiveToggle(v);}}>{archived?"Flyt til aktive":"Arkivér"}</button>
+              <button className="btn btn-ghost" onClick={save}>Gem</button>
+            </div>
+          </div>
+
+          {/* Tabs */}
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {["Basis","Maskiner","Log","Bogholderi"].map(t=><TabBtn key={t} t={t}/>)}
+          </div>
+
+          {/* BASIS */}
+          {tab==="Basis" && (
+            <div className="grid md:grid-cols-2 gap-4">
+              <div className="card p-4 space-y-3">
+                <h2 className="font-semibold text-gray-900">Basis</h2>
+                <Field label="Titel (vises i oversigten)"><Text value={title} onChange={e=>setTitle(e.target.value)} placeholder="Fx 2025-63 – Etape 1"/></Field>
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <Field label="Vores sagsnr"><Text value={voresSagsnr} onChange={e=>setVores(e.target.value)}/></Field>
+                  <Field label="Kundens sagsnr"><Text value={kundensSagsnr} onChange={e=>setKundens(e.target.value)}/></Field>
+                </div>
+                <Field label="Adresse"><Text value={adresse} onChange={e=>setAdresse(e.target.value)}/></Field>
+                <Field label="Bygherre"><Text value={bygherre} onChange={e=>setBygherre(e.target.value)}/></Field>
+
+                <h3 className="font-semibold pt-2">Kontakt</h3>
+                <Field label="Projektleder – Navn"><Text value={plNavn} onChange={e=>setPLNavn(e.target.value)}/></Field>
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <Field label="Projektleder – Tlf"><Text value={plTlf} onChange={e=>setPLTlf(e.target.value)}/></Field>
+                  <Field label="Projektleder – Email"><Text value={plEmail} onChange={e=>setPLEmail(e.target.value)}/></Field>
+                </div>
+                <Field label="Sagsansvarlig"><Text value={sagsansvarlig} onChange={e=>setSagsansvarlig(e.target.value)}/></Field>
+                <Field label="Sagstype"><Sel value={caseType} onChange={e=>setCaseType(e.target.value)} options={["",...CASE_TYPES]}/></Field>
+              </div>
+
+              <div className="card p-4 space-y-3">
+                <h2 className="font-semibold">Status</h2>
+                <div className="flex flex-wrap gap-2">
+                  <span className="chip">Maskiner: {machines.length}</span>
+                  <span className="chip chip-blue">Aktive: {machines.filter(m=>m.opsatDato && !m.nedtagetDato).length}</span>
+                  <span className="chip chip-red">Nedtaget: {machines.filter(m=>m.nedtagetDato).length}</span>
+                  {archived && <span className="chip chip-amber">Arkiveret</span>}
+                </div>
+                <p className="text-xs text-gray-500">Sidst opdateret: {initial.updatedAt || "—"}</p>
+              </div>
+            </div>
+          )}
+
+          {/* MASKINER */}
+          {tab==="Maskiner" && (
+            <div className="card p-4 space-y-4">
+              {/* Valgt dato/klok for scanning og tjekboks-nedtag */}
+              <div className="grid md:grid-cols-3 gap-2 items-end">
+                <Field label="Valgt dato & klok (bruges til opsæt/nedtag)">
+                  <input type="datetime-local" className="input" value={dt} onChange={e=>setDt(e.target.value)}/>
+                </Field>
+                <div className="md:col-span-2 flex items-end gap-2">
+                  <button className="btn btn-primary" onClick={onScan}>Aktivér NFC scan</button>
+                  {nfcMsg && <div className="text-sm text-gray-700">{nfcMsg}</div>}
+                </div>
+              </div>
+
+              {/* Nedtag via tjekboks (aktive maskiner) */}
+              <div className="p-3 rounded-lg border bg-white">
+                <div className="font-medium mb-2">Nedtag via tjekboks (aktive maskiner)</div>
+                {machines.filter(m=>m.opsatDato && !m.nedtagetDato).length===0 ? (
+                  <div className="text-sm text-gray-500">Ingen aktive maskiner.</div>
+                ) : (
+                  <ul className="space-y-1">
+                    {machines.map((m,i)=> m.opsatDato && !m.nedtagetDato ? (
+                      <li key={m.id} className="flex items-center gap-3 text-sm">
+                        <input type="checkbox" onChange={e=>toggleDown(i,e.target.checked)} />
+                        <span className="font-medium">{m.type||"Maskine"}</span>
+                        <span className="text-gray-600">· {m.serial||"—"}{m.nfc?` · NFC: ${m.nfc}`:""}</span>
+                        <span className="chip chip-blue">Opsat: {m.opsatDato}</span>
+                      </li>
+                    ):null)}
+                  </ul>
+                )}
+              </div>
+
+              {/* Liste med redigering */}
+              {machines.length===0 && <p className="text-gray-500">Ingen maskiner endnu.</p>}
+              <ul className="space-y-2">
+                {machines.map((m,i)=>(
+                  <li key={m.id} className="border rounded-lg p-2 bg-white">
+                    <div className="flex items-center justify-between">
+                      <div className="min-w-0">
+                        <div className="text-sm">
+                          <span className="font-semibold">{m.type||"Maskine"}</span>
+                          <span className="text-gray-500"> · Serie: {m.serial||"—"}</span>
+                          {m.nfc && <span className="text-gray-500"> · NFC: {m.nfc}</span>}
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {m.opsatDato && <span className="chip chip-blue">Opsat: {m.opsatDato}</span>}
+                          {m.nedtagetDato && <span className="chip chip-red">Nedtaget: {m.nedtagetDato}</span>}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <button className="btn btn-danger" onClick={()=>{ setMachines(machines.filter((_,ix)=>ix!==i)); addLog(`Slettede ${m.type||"Maskine"} ${m.serial||m.id}`); }}>Slet</button>
+                      </div>
+                    </div>
+                    <div className="mt-3 grid md:grid-cols-2 gap-3">
+                      <Field label="Type"><Sel value={m.type||""} onChange={e=>updMachine(i,"type",e.target.value)} options={["","Affugter","Blæser","Drænhulsblæser","Kalorifer","Generator","Tank","Diverse","Andet","Slange"]}/></Field>
+                      <Field label="Serienummer"><Text value={m.serial||""} onChange={e=>updMachine(i,"serial",e.target.value)} placeholder="fx BL-1001"/></Field>
+                      <Field label="NFC-ID (udfyldes ved scan)"><Text value={m.nfc||""} onChange={e=>updMachine(i,"nfc",e.target.value)} placeholder="—"/></Field>
+                      <Field label="Opsat – dato/klok (manuel)">
+                        <div className="flex gap-2">
+                          <input type="datetime-local" className="input" value={(m.opsatDato?m.opsatDato.replace(" ","T").slice(0,16):"")} onChange={e=>updMachine(i,"opsatDato",fromLocalDT(e.target.value))}/>
+                        </div>
+                      </Field>
+                      <Field label="Nedtaget – dato/klok (manuel)">
+                        <div className="flex gap-2">
+                          <input type="datetime-local" className="input" value={(m.nedtagetDato?m.nedtagetDato.replace(" ","T").slice(0,16):"")} onChange={e=>updMachine(i,"nedtagetDato",fromLocalDT(e.target.value))}/>
+                          <button className="btn btn-ghost" onClick={()=>updMachine(i,"nedtagetDato","")}>Ryd</button>
+                        </div>
+                      </Field>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* LOG */}
+          {tab==="Log" && (
+            <div className="card p-4 space-y-3">
+              <h2 className="font-semibold">Log / Historik</h2>
+              <LogList log={log}/>
+            </div>
+          )}
+
+          {/* BOGHOLDERI */}
+          {tab==="Bogholderi" && (
+            <AccountingTab machines={machines}/>
+          )}
+        </div>
+      );
+    }
+
+    // ---------- oversigt ----------
+    function CaseList({cases,tab,setTab,open,create}){
+      const filtered=cases.filter(c=>tab==="Aktive"?!c.archived:c.archived);
+      return (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between toolbar py-2 px-2 rounded-xl border border-gray-200">
+            <h1 className="text-xl md:text-2xl font-extrabold tracking-tight">Sagsoversigt</h1>
+            <button className="btn btn-primary" onClick={create}>+ Ny sag</button>
+          </div>
+          <div className="flex gap-2">{["Aktive","Arkiv"].map(t=><button key={t} onClick={()=>setTab(t)} className={`btn btn-ghost ${tab===t?"ring-2 ring-blue-400":""}`}>{t}</button>)}</div>
+          <div className="grid gap-3">
+            {filtered.length===0 ? <div className="card p-6 text-gray-500">Ingen sager i “{tab}”.</div> :
+              filtered.map((c)=>{ const i=cases.indexOf(c);
+                return (
+                  <div key={c.id} className="card p-4 flex items-center justify-between">
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate text-gray-900">{c.title||c.voresSagsnr||"Sag uden navn"}</div>
+                      <div className="text-xs text-gray-500 truncate">{c.adresse||"—"} · {c.caseType||"—"} · {c.updatedAt}</div>
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {c.blocks?.length>0 && <span className="chip">Blokke: {c.blocks.length}</span>}
+                        {c.machines?.length>0 && <span className="chip">Maskiner: {c.machines.length}</span>}
+                        {c.archived && <span className="chip chip-amber">Arkiv</span>}
+                      </div>
+                    </div>
+                    <button className="btn btn-soft rounded-md px-3 py-2" onClick={()=>open(i)}>Åbn</button>
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+      );
+    }
+
+    // ---------- root ----------
+    function App(){
+      const [cases,setCases]=useState(loadCases());
+      const [tab,setTab]=useState("Aktive");
+      const [activeIndex,setActiveIndex]=useState(null);
+      useEffect(()=>saveCases(cases),[cases]);
+
+      const createCase=()=>{ const c={ id:uuid(), title:"", updatedAt:nowISO(), archived:false,
+        caseType:"", blocks:[], machines:[], log:[], pricing:{ext:{slange:{},other:[]}} };
+        setCases(prev=>{const next=[...prev,c]; setActiveIndex(next.length-1); return next;}); };
+      const open=(ix)=>setActiveIndex(ix);
+      const save=(payload)=>{ setCases(prev=>{const next=[...prev]; next[activeIndex]=payload; return next;}); };
+      const toggleArchive=(newVal)=>{ setCases(prev=>{const next=[...prev]; if(activeIndex!=null&&next[activeIndex]) next[activeIndex].archived=newVal; return next;}); };
+
+      if(activeIndex!=null){ const current=cases[activeIndex]||{}; return <CaseEditor initial={current} onCancel={()=>setActiveIndex(null)} onSave={save} onArchiveToggle={toggleArchive}/>; }
+      return <CaseList cases={cases} tab={tab} setTab={setTab} open={open} create={createCase}/>;
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+  </script>
+</body>
+</html>
